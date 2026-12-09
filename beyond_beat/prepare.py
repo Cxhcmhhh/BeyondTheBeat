@@ -1,4 +1,4 @@
-"""Build review-aware training shards from the running local processing pipeline."""
+"""Build training shards from preprocessed tri-modal annotations."""
 import argparse
 from collections import defaultdict,Counter
 import csv

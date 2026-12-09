@@ -3,7 +3,7 @@ from .geometry import forward_kinematics, FEET
 
 
 def masked_mean(value, mask, per_sample=False, weight=None):
-    """Retain the original global masked reduction unless explicitly opted in."""
+    """Compute a global masked mean or per-sample weighted means."""
     if per_sample or weight is not None:
         return weighted_masked_mean(value, mask, weight=weight, per_sample=per_sample)
     while value.ndim > mask.ndim:
@@ -14,8 +14,7 @@ def masked_mean(value, mask, per_sample=False, weight=None):
 def weighted_masked_mean(value, mask, weight=None, per_sample=False):
     """Average valid elements within samples before optional timestep weighting.
 
-    Without weighting or a per-sample request, use the exact legacy reduction,
-    including its treatment of samples with different numbers of valid frames.
+    Without weighting or a per-sample request, use the global masked mean.
     Empty samples contribute zero to the opt-in batch average.
     """
     if weight is None and not per_sample:
