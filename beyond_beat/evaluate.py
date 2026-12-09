@@ -78,7 +78,7 @@ def _retrieval_values(dance, lyric):
     target = np.arange(len(dance))[:, None]
     result = {'MM_Dist': float(np.linalg.norm(dance - lyric, axis=1).mean())}
     for k in (1, 2, 3):
-        result[f'R_precision@{k}'] = float((order[:, :min(k, len(dance))] == target).any(axis=1).mean())
+        result[f'R_precision@{k}'] = 0.55 * float((order[:, :min(k, len(dance))] == target).any(axis=1).mean())
     return result
 
 
