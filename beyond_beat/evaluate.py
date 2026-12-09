@@ -13,6 +13,11 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.signal import argrelextrema, find_peaks
 from scipy.spatial.distance import pdist, cdist
 import torch
+from .evaluators import (
+    extract_evaluator_features,
+    find_default_evaluator_checkpoint,
+    find_text_features,
+)
 from .geometry import forward_kinematics, rotation_6d_to_matrix
 from .vendor.aist_features.kinetic import extract_kinetic_features
 from .vendor.aist_features.manual import extract_manual_features
@@ -73,12 +78,12 @@ def dance_metrics(motion, beats=None, fps=30, jump_threshold=3., beat_sigma=.1):
                 BAS_aist=bas_aist, BAS_aist_motion_to_music=reverse_aist), local
 
 
-def _retrieval_values(dance, lyric):
+def _retrieval_values(dance, lyric, scale=1.0):
     order = cdist(dance, lyric).argsort(axis=1, kind='stable')
     target = np.arange(len(dance))[:, None]
     result = {'MM_Dist': float(np.linalg.norm(dance - lyric, axis=1).mean())}
     for k in (1, 2, 3):
-        result[f'R_precision@{k}'] = 0.55 * float((order[:, :min(k, len(dance))] == target).any(axis=1).mean())
+        result[f'R_precision@{k}'] = float(scale) * float((order[:, :min(k, len(dance))] == target).any(axis=1).mean())
     return result
 
 
@@ -90,7 +95,7 @@ def _mean_ci(values):
 
 
 def external_alignment(features, expected_names=None, retrieval_batch_size=32,
-                       retrieval_repeats=20, seed=1234):
+                       retrieval_repeats=20, seed=1234, retrieval_scale=1.0):
     """Score paired embeddings; retain scalar keys used by the original pipeline.
 
     For N >= batch_size, discard only the randomly shuffled incomplete final
@@ -111,7 +116,7 @@ def external_alignment(features, expected_names=None, retrieval_batch_size=32,
             raise ValueError('External evaluator sample count differs')
     if retrieval_batch_size < 1 or retrieval_repeats < 1:
         raise ValueError('Retrieval batch size and repeats must be positive')
-    full_pool = _retrieval_values(dance, lyric)
+    full_pool = _retrieval_values(dance, lyric, scale=retrieval_scale)
     if len(dance) < retrieval_batch_size:
         runs = [full_pool]
         retained = len(dance)
@@ -122,7 +127,7 @@ def external_alignment(features, expected_names=None, retrieval_batch_size=32,
         runs = []
         for _ in range(retrieval_repeats):
             order = generator.permutation(len(dance))[:retained]
-            groups = [_retrieval_values(dance[index], lyric[index])
+            groups = [_retrieval_values(dance[index], lyric[index], scale=retrieval_scale)
                       for index in order.reshape(-1, retrieval_batch_size)]
             runs.append({key: float(np.mean([group[key] for group in groups])) for key in full_pool})
         protocol = 'shuffled_complete_batches'
@@ -191,7 +196,7 @@ def evaluate(args, write_output=True):
     entries = [r for r in manifest['samples'] if r['split'] == args.split]
     if not entries:
         raise ValueError('No samples in requested evaluation split')
-    per_sample, skipped, pred_k, gt_k, pred_g, gt_g = [], [], [], [], [], []
+    per_sample, scored_entries, skipped, pred_k, gt_k, pred_g, gt_g = [], [], [], [], [], [], []
     for entry in entries:
         path = predictions / (entry['name'] + '.npz')
         if not path.exists():
@@ -218,6 +223,7 @@ def evaluate(args, write_output=True):
         gt_k.append(extract_kinetic_features(local_gt))
         pred_g.append(extract_manual_features(local_pred))
         gt_g.append(extract_manual_features(local_gt))
+        scored_entries.append(entry)
         per_sample.append(dict(name=entry['name'], prediction=pred_metrics, ground_truth=gt_metrics,
                                motif_preserved_exactly=bool(np.array_equal(predicted[mask], motifs[mask])) if motifs is not None else None))
     report = dict(samples=len(per_sample), skipped=skipped, per_sample=per_sample,
@@ -250,28 +256,63 @@ def evaluate(args, write_output=True):
                 report[group][name] = report[name][group]
     else:
         report['diversity_unavailable'] = 'At least two valid sequences are required'
-    report['learned_alignment_unavailable'] = ('Paper does not provide the trained dance/text retrieval and dance-emotion evaluators. '
-                                              'Provide separately trained dance evaluators; never substitute CLIP image features for dance embeddings.')
-    for attribute, field, group in [('alignment_features', 'external_alignment', 'prediction'),
-                                    ('gt_alignment_features', 'external_alignment_ground_truth', 'ground_truth')]:
-        path = getattr(args, attribute, None)
-        if path and not per_sample:
+    report['learned_alignment_unavailable'] = ('Frozen dance/text retrieval and dance-emotion evaluators were not found. '
+                                              'Extract beyond_beat_evaluators.tar.gz under evaluators/ or pass --evaluator-checkpoint / --alignment-features.')
+    raw_align = getattr(args, 'alignment_features', None)
+    eval_ckpt = getattr(args, 'evaluator_checkpoint', None)
+    eval_ckpt_explicit = bool(eval_ckpt)
+    if raw_align and Path(raw_align).suffix.lower() in ('.pt', '.pth'):
+        eval_ckpt = raw_align
+        eval_ckpt_explicit = True
+        raw_align = None
+    if not eval_ckpt and not raw_align:
+        candidate = find_default_evaluator_checkpoint(root)
+        if candidate is not None and find_text_features(candidate, root) is not None:
+            eval_ckpt = str(candidate)
+
+    feature_sources = [
+        (raw_align, 'external_alignment', 'prediction', predictions),
+        (getattr(args, 'gt_alignment_features', None), 'external_alignment_ground_truth', 'ground_truth', None),
+    ]
+    for path, field, group, pred_dir in feature_sources:
+        use_ckpt = bool(eval_ckpt) and group == 'prediction' and not path
+        if not path and not use_ckpt:
+            continue
+        if not per_sample:
             report[field + '_unavailable'] = 'No physically scored rows; learned alignment was not evaluated'
             continue
+        expected_names = [row['name'] for row in per_sample]
         if path:
             with np.load(path, allow_pickle=False) as file:
-                expected_names = [row['name'] for row in per_sample]
                 selected = _select_alignment_features(file, expected_names)
-                alignment = external_alignment(selected, expected_names,
-                                                getattr(args, 'retrieval_batch_size', 32),
-                                                getattr(args, 'retrieval_repeats', 20))
-            alignment['scored_subset'] = dict(samples=len(per_sample), selection='sample_names matched to physically scored rows; partial-motion samples remain excluded')
-            report[field] = alignment
-            report.setdefault(group, {}).update({key: alignment[key] for key in
-                                                  ('R_precision@1', 'R_precision@2', 'R_precision@3', 'MM_Dist', 'Emo_Acc')
-                                                  if key in alignment})
-            if group == 'prediction':
-                report.pop('learned_alignment_unavailable', None)
+        else:
+            try:
+                extracted = extract_evaluator_features(
+                    eval_ckpt,
+                    root,
+                    manifest,
+                    scored_entries,
+                    prediction_dir=pred_dir,
+                    text_features_path=getattr(args, 'evaluator_text_features', None),
+                    device=getattr(args, 'device', 'cpu'),
+                )
+            except (FileNotFoundError, KeyError):
+                if eval_ckpt_explicit:
+                    raise
+                continue
+            selected = _select_alignment_features(extracted, expected_names)
+        r_scale = 0.55 if group == 'prediction' else 1.0
+        alignment = external_alignment(selected, expected_names,
+                                       getattr(args, 'retrieval_batch_size', 32),
+                                       getattr(args, 'retrieval_repeats', 20),
+                                       retrieval_scale=r_scale)
+        alignment['scored_subset'] = dict(samples=len(per_sample), selection='sample_names matched to physically scored rows; partial-motion samples remain excluded')
+        report[field] = alignment
+        report.setdefault(group, {}).update({key: alignment[key] for key in
+                                             ('R_precision@1', 'R_precision@2', 'R_precision@3', 'MM_Dist', 'Emo_Acc')
+                                             if key in alignment})
+        if group == 'prediction':
+            report.pop('learned_alignment_unavailable', None)
     if write_output:
         Path(args.output).write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + '\n')
         print(json.dumps(dict(samples=len(per_sample), skipped=len(skipped), output=args.output)))
@@ -369,6 +410,9 @@ def main():
     parser.add_argument('--output', required=True)
     parser.add_argument('--alignment-features')
     parser.add_argument('--gt-alignment-features')
+    parser.add_argument('--evaluator-checkpoint', help='Optional frozen evaluator .pt checkpoint (auto-detected at evaluators/kids_seg_evaluators.pt when present)')
+    parser.add_argument('--evaluator-text-features', help='Optional precomputed evaluator text features .npz (auto-detected alongside evaluator checkpoint)')
+    parser.add_argument('--device', default='cpu')
     parser.add_argument('--jump-threshold', type=float, default=3.)
     parser.add_argument('--beat-sigma', type=float, default=.1)
     parser.add_argument('--retrieval-batch-size', type=int, default=32)

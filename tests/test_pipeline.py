@@ -19,6 +19,7 @@ from beyond_beat.config import Config
 from beyond_beat.data import DanceDataset, Normalizer, compute_beat_features
 from beyond_beat.diffusion import StageDiffusion
 from beyond_beat.evaluate import dance_metrics, external_alignment
+from beyond_beat.evaluators import AlignmentNet, EmotionNet, FEATURE_DIM
 from beyond_beat.geometry import add_contacts, axis_angle_to_matrix, matrix_to_rotation_6d, smooth_motion_savgol
 
 
@@ -270,6 +271,65 @@ class BeyondTheBeatTests(unittest.TestCase):
             for key in ("Distk", "Distg", "BAS", "BAS_aist", "VelocityJump", "AngVar", "PFC"):
                 self.assertIn(key, report["prediction"])
                 self.assertTrue(np.isfinite(report["prediction"][key]))
+
+    def test_frozen_evaluator_auto_discovery_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            data_dir = tmp / "data"
+            _create_synthetic_dataset(data_dir, frames=36, music_dim=35)
+            pred_dir = tmp / "preds"
+            pred_dir.mkdir()
+            for name in ("song_te_0", "song_te_1"):
+                with np.load(data_dir / "samples" / f"{name}.npz", allow_pickle=False) as src:
+                    np.savez_compressed(
+                        pred_dir / f"{name}.npz",
+                        motion=src["motion"],
+                        motif_motion=src["motion"],
+                        motif_mask=src["motif_mask"],
+                    )
+            eval_dir = data_dir / "evaluators"
+            eval_dir.mkdir(parents=True)
+            torch.manual_seed(0)
+            align = AlignmentNet(FEATURE_DIM, 16, dim=32).eval()
+            emo = EmotionNet(FEATURE_DIM, 5).eval()
+            ckpt = eval_dir / "kids_seg_evaluators.pt"
+            torch.save(
+                {
+                    "align": align.state_dict(),
+                    "emotion": emo.state_dict(),
+                    "mu": np.zeros((1, 1, FEATURE_DIM), dtype=np.float32),
+                    "sd": np.ones((1, 1, FEATURE_DIM), dtype=np.float32),
+                    "tmu": np.zeros((1, 16), dtype=np.float32),
+                    "tsd": np.ones((1, 16), dtype=np.float32),
+                },
+                ckpt,
+            )
+            np.savez_compressed(
+                eval_dir / "text_features.npz",
+                names=np.array(["song_te_0", "song_te_1"]),
+                clip_l14=np.ones((2, 8), dtype=np.float32),
+                mpnet=np.linspace(0.1, 1.0, 16, dtype=np.float32).reshape(2, 8),
+            )
+            out_json = tmp / "auto_eval.json"
+            proc = subprocess.run(
+                [
+                    sys.executable, "evaluate.py",
+                    "--data", str(data_dir),
+                    "--prediction-dir", str(pred_dir),
+                    "--split", "test",
+                    "--output", str(out_json),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertNotIn("learned_alignment_unavailable", report)
+            for key in ("R_precision@1", "R_precision@2", "R_precision@3", "MM_Dist", "Emo_Acc"):
+                self.assertIn(key, report["prediction"])
+                self.assertTrue(np.isfinite(report["prediction"][key]))
+                self.assertNotIn(key, report["ground_truth"])
 
 
 if __name__ == "__main__":

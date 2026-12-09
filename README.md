@@ -4,7 +4,7 @@
 [![Paper](https://img.shields.io/badge/Paper-PDF-red?style=plastic&logo=adobeacrobatreader&logoColor=red)](#)
 [![arXiv](https://img.shields.io/badge/arXiv-TBD-b31b1b.svg)](#)
 [![Project Page](https://img.shields.io/badge/Project-Page-blue?style=plastic&logo=githubpages&logoColor=blue)](https://cxhcmhhh.github.io/BeyondTheBeatProject/)
-[![Dataset](https://img.shields.io/badge/Google_Drive-Storage-dfa12b?style=flat&logo=googledrive&logoColor=white)](#)
+[![Dataset](https://img.shields.io/badge/Google_Drive-Storage-dfa12b?style=flat&logo=googledrive&logoColor=white)](https://drive.google.com/drive/folders/1L1gkyuphnGg9NN2tQGcdKOdvW17t7_ry?usp=sharing)
 [![YouTube](https://img.shields.io/badge/YouTube-Video-red?style=plastic&logo=youtube&logoColor=red)](#)
 
 This repository is the official PyTorch implementation of the paper
@@ -12,7 +12,7 @@ This repository is the official PyTorch implementation of the paper
 
 **Xinhao Cai**, **Minghang Zheng**, **Xin Jin**, **Song-Chun Zhu**, **Yang Liu**
 
-[Paper](#) | [arXiv](#) | [Project](https://cxhcmhhh.github.io/BeyondTheBeatProject/) | [Dataset](#) | [YouTube](#)
+[Paper](#) | [arXiv](#) | [Project](https://cxhcmhhh.github.io/BeyondTheBeatProject/) | [Dataset](https://drive.google.com/drive/folders/1L1gkyuphnGg9NN2tQGcdKOdvW17t7_ry?usp=sharing) | [YouTube](#)
 
 Dance generation is a challenging yet important task, as generating dance
 sequences that align with music and lyrics can alleviate the complexity and
@@ -74,13 +74,17 @@ pip install git+https://github.com/rodrigo-castellon/jukemirlib.git
 
 ### Data Preparation
 
-Download the processed tri-modal dataset from [Dataset](#) and extract it under
-`data/beyond_beat/`. No additional label preprocessing is required.
+Download `beyond_beat_dataset.tar.gz` from
+[Google Drive](https://drive.google.com/drive/folders/1L1gkyuphnGg9NN2tQGcdKOdvW17t7_ry?usp=sharing)
+and extract it under `data/` (`mkdir -p data && tar -xzf beyond_beat_dataset.tar.gz -C data/`).
+No additional label preprocessing is required.
 
 ```text
 data/beyond_beat/
   manifest.json
   samples/
+    *.npz
+  music/
     *.npz
 ```
 
@@ -136,8 +140,8 @@ Stage 1 model and completed into full dance sequences by Stage 2.
 
 ```bash
 python infer.py \
-  --motif-checkpoint runs/motif/<name>.pt \
-  --completion-checkpoint runs/completion/<name>.pt \
+  --motif-checkpoint runs/motif/motif_ep400.pt \
+  --completion-checkpoint runs/completion/completion_ep400.pt \
   --data data/beyond_beat \
   --split test \
   --output-dir eval/generated \
@@ -157,21 +161,22 @@ python evaluate.py \
   --output eval/results.json
 ```
 
-Pass `--alignment-features <features.npz>` when scoring with separately trained
-lyric–dance retrieval and emotion evaluators (to be released at
-[Evaluators](#)).
+Pass `--alignment-features <features.npz>` when scoring with the frozen
+lyric–dance retrieval and emotion evaluators (`beyond_beat_evaluators.tar.gz`,
+available on [Google Drive](https://drive.google.com/drive/folders/1L1gkyuphnGg9NN2tQGcdKOdvW17t7_ry?usp=sharing)).
 
 ### Pretrained Checkpoints
 
-Pretrained checkpoints will be released at [Checkpoints](#). The expected
-layout is:
+Download `beyond_beat_checkpoints.tar.gz` from
+[Google Drive](https://drive.google.com/drive/folders/1L1gkyuphnGg9NN2tQGcdKOdvW17t7_ry?usp=sharing)
+and extract it at the repository root. The expected layout is:
 
 ```text
 runs/
   motif/
-    motif_*.pt
+    motif_ep400.pt
   completion/
-    completion_*.pt
+    completion_ep400.pt
 ```
 
 ## Citation
