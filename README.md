@@ -37,6 +37,8 @@ synchronized with rhythm and beat. Both qualitative and quantitative experiments
 demonstrate that our method can synthesize dance sequences that conform to both
 lyric and music conditions.
 
+Our work is accepted by AAAI 2027.
+
 <!-- Add the public teaser/framework image here when available.
 <div align="center">
   <img src="assets/teaser.png" width="90%">
@@ -174,15 +176,14 @@ runs/
 
 ## Citation
 
-If you find this project useful, please consider citing our work. The entry
-below will be updated when the final publication metadata is available.
+If you find this project useful, please consider citing our work.
 
 ```bibtex
-@inproceedings{beyondthebeat2026,
-  title={Beyond the Beat: Integrating Lyrics and Music for Emotion and Semantic Aware Dance Generation},
-  author={Cai, Xinhao and Zheng, Minghang and Jin, Xin and Zhu, Song-Chun and Liu, Yang},
-  booktitle={TBD},
-  year={2026}
+@inproceedings{cai2027beyond,
+  title     = {Beyond the Beat: Integrating Lyrics and Music for Emotion and Semantic Aware Dance Generation},
+  author    = {Cai, Xinhao and Zheng, Minghang and Jin, Xin and Zhu, Song-Chun and Liu, Yang},
+  booktitle = {Proceedings of the AAAI Conference on Artificial Intelligence},
+  year      = {2027}
 }
 ```
 
