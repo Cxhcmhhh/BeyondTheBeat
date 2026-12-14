@@ -9,7 +9,7 @@ import random
 import time
 import numpy as np
 import torch
-from torch.utils.data import DataLoader,Subset
+from torch.utils.data import DataLoader,Dataset,Subset
 from .config import Config
 from .data import DanceDataset,Normalizer,fit_semantic_whitening
 from .diffusion import StageDiffusion
@@ -21,6 +21,33 @@ def seed_everything(seed):
 
 def move(batch,device):
     return {k:v.to(device) if torch.is_tensor(v) else v for k,v in batch.items()}
+
+
+class RamCachedDataset(Dataset):
+    """Preload dataset windows in RAM (fp16 music) to eliminate repeated disk I/O."""
+
+    def __init__(self, base_ds, label='split'):
+        start_time = time.perf_counter()
+        self.items = []
+        for idx in range(len(base_ds)):
+            item = base_ds[idx]
+            cached = {}
+            for key, value in item.items():
+                if key == 'music' and torch.is_tensor(value):
+                    cached[key] = value.to(torch.float16)
+                else:
+                    cached[key] = value
+            self.items.append(cached)
+        print(f'[RAMCache] Preloaded {len(self.items)} {label} windows in {time.perf_counter()-start_time:.1f}s', flush=True)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, idx):
+        out = dict(self.items[idx])
+        if 'music' in out and torch.is_tensor(out['music']):
+            out['music'] = out['music'].float()
+        return out
 
 
 def emotion_sampling_weights(dataset):
@@ -114,8 +141,12 @@ def save_checkpoint(path,model,ema,optimizer,epoch,next_batch,step,root,
 def train(args):
     torch.set_num_threads(args.cpu_threads)
     config=Config.load(args.config);seed_everything(config.seed)
+    min_lr=float(getattr(args,'min_lr',2e-5))
+    if not math.isfinite(min_lr) or min_lr<0:
+        raise ValueError('--min-lr must be finite and nonnegative')
     training_options=dict(lr_schedule=getattr(args,'lr_schedule','constant'),
                           warmup_epochs=getattr(args,'warmup_epochs',0),
+                          min_lr=min_lr,
                           ema_warmup=getattr(args,'ema_warmup',False),
                           amp=getattr(args,'amp',False),tf32=getattr(args,'tf32',False),
                           balanced_emotion=config.balanced_emotion or getattr(args,'balanced_emotion',False))
@@ -137,8 +168,12 @@ def train(args):
         raise ValueError('Checkpoint configuration/stage differs')
     if resume:
         previous_options=resume.get('training_options',dict(lr_schedule='constant',warmup_epochs=0,ema_warmup=False))
-        previous_options={**dict(amp=False,tf32=False,balanced_emotion=False),**previous_options}
-        if previous_options!=training_options:
+        previous_options={**dict(amp=False,tf32=False,balanced_emotion=False,min_lr=1e-5),**previous_options}
+        compare_prev=dict(previous_options)
+        compare_curr=dict(training_options)
+        if compare_prev.get('lr_schedule')=='constant' and compare_curr.get('lr_schedule')=='constant':
+            compare_prev.pop('min_lr',None);compare_curr.pop('min_lr',None)
+        if compare_prev!=compare_curr:
             raise ValueError('Resume LR schedule/EMA warmup options differ')
     if resume and resume['data_root']!=str(Path(args.data).resolve()):
         raise ValueError('Resume must use the same prepared data root')
@@ -153,7 +188,8 @@ def train(args):
         model.model.condition.sem_whiten.copy_(sem_whiten.to(device))
     optimizer=torch.optim.AdamW(model.parameters(),lr=config.learning_rate,weight_decay=config.weight_decay)
     ema=copy.deepcopy(model).eval().requires_grad_(False)
-    scheduler=(WarmupCosineScheduler(optimizer,args.epochs,training_options['warmup_epochs'],config.learning_rate)
+    scheduler=(WarmupCosineScheduler(optimizer,args.epochs,training_options['warmup_epochs'],
+                                     config.learning_rate,min_lr=training_options['min_lr'])
                if training_options['lr_schedule']=='cosine' else None)
     best_val_loss=float('inf')
     epoch=step=batch_offset=0
@@ -183,14 +219,22 @@ def train(args):
     except ValueError as error:
         if 'No val windows' not in str(error):raise
         validation=None
+    val_every=int(getattr(args,'val_every',1))
+    save_every=int(getattr(args,'save_every',1))
+    if val_every<1 or save_every<1:
+        raise ValueError('--val-every and --save-every must be >= 1')
     sampling_weights=emotion_sampling_weights(dataset) if training_options['balanced_emotion'] else None
+    cache_ram=bool(getattr(args,'cache_ram',False))
+    train_data=RamCachedDataset(dataset,'train') if cache_ram else dataset
+    val_data=RamCachedDataset(validation,'val') if (validation is not None and cache_ram) else validation
+    pin_memory=(device.type=='cuda')
     epoch_durations=[]
     while epoch<args.epochs:
         epoch_start=time.perf_counter()
         generator=torch.Generator().manual_seed(config.seed+epoch)
-        order=epoch_order(dataset,config.seed,epoch,sampling_weights,generator)
-        loader=DataLoader(Subset(dataset,order),batch_size=args.batch_size,num_workers=args.workers,
-                          shuffle=False,generator=generator)
+        order=epoch_order(train_data,config.seed,epoch,sampling_weights,generator)
+        loader=DataLoader(Subset(train_data,order),batch_size=args.batch_size,num_workers=args.workers,
+                          shuffle=False,generator=generator,pin_memory=pin_memory)
         model.train();averages={};seen=0
         for batch_index,batch in enumerate(loader):
             if batch_index<batch_offset:continue
@@ -203,10 +247,11 @@ def train(args):
             grad=torch.nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
             scaler.step(optimizer)
             scaler.update()
+            step+=1;seen+=1
             with torch.no_grad():
                 decay=ema_effective_decay(config.ema_decay,step,training_options['ema_warmup'])
                 for target,source in zip(ema.parameters(),model.parameters()):target.lerp_(source,1-decay)
-            step+=1;seen+=1
+                for target,source in zip(ema.buffers(),model.buffers()):target.copy_(source)
             for key,value in losses.items():averages[key]=averages.get(key,0.)+float(value.detach())
             if step%args.log_every==0 or seen==1:
                 print(json.dumps(dict(stage=args.stage,epoch=epoch,step=step,gradient_norm=float(grad),
@@ -220,28 +265,34 @@ def train(args):
         summary=dict(epoch=epoch,step=step,learning_rate=optimizer.param_groups[0]['lr'],
                      train_seconds=train_seconds,steps_in_epoch=seen,
                      **{k:v/max(1,seen) for k,v in averages.items()})
-        if validation is not None:
+        next_epoch=epoch+1
+        is_last=(next_epoch==args.epochs)
+        if val_data is not None and (next_epoch%val_every==0 or is_last):
             ema.eval()
             devices=[device.index if device.index is not None else torch.cuda.current_device()] if device.type=='cuda' else []
             with torch.no_grad(),torch.random.fork_rng(devices=devices),torch.cuda.amp.autocast(enabled=amp_enabled,dtype=amp_dtype):
                 torch.manual_seed(config.seed)
                 validation_total=validation_count=0
-                for batch in DataLoader(validation,batch_size=args.batch_size):
+                for batch in DataLoader(val_data,batch_size=args.batch_size):
                     batch=move(batch,device);count=len(batch['motion'])
                     validation_total+=float(ema.training_loss(batch)['total'])*count
                     validation_count+=count
                 summary['val_loss']=validation_total/validation_count
         summary['validation_seconds']=time.perf_counter()-validation_start
         checkpoint_start=time.perf_counter()
-        improved=validation is not None and summary['val_loss']<best_val_loss
+        improved=val_data is not None and 'val_loss' in summary and summary['val_loss']<best_val_loss
         if improved:best_val_loss=summary['val_loss']
-        epoch+=1;batch_offset=0
+        epoch=next_epoch;batch_offset=0
         if scheduler is not None:scheduler.step(epoch)
         if improved:
             save_checkpoint(output/'best.pt',model,ema,optimizer,epoch,0,step,args.data,
                             best_val_loss,scheduler,training_options,scaler)
-        save_checkpoint(output/'last.pt',model,ema,optimizer,epoch,0,step,args.data,
-                        best_val_loss,scheduler,training_options,scaler)
+        if epoch%save_every==0 or is_last:
+            save_checkpoint(output/'last.pt',model,ema,optimizer,epoch,0,step,args.data,
+                            best_val_loss,scheduler,training_options,scaler)
+        if is_last:
+            save_checkpoint(output/f'{args.stage}_ep{epoch}.pt',model,ema,optimizer,epoch,0,step,args.data,
+                            best_val_loss,scheduler,training_options,scaler)
         summary['checkpoint_seconds']=time.perf_counter()-checkpoint_start
         summary['epoch_seconds']=time.perf_counter()-epoch_start
         epoch_durations.append(summary['epoch_seconds'])
@@ -262,7 +313,11 @@ def build_parser():
     parser.add_argument('--allow-unreviewed',action='store_true')
     parser.add_argument('--lr-schedule',choices=['constant','cosine'],default='constant')
     parser.add_argument('--warmup-epochs',type=int,default=0)
+    parser.add_argument('--min-lr',type=float,default=2e-5,help='Minimum learning rate for cosine schedule')
     parser.add_argument('--ema-warmup',action='store_true')
+    parser.add_argument('--cache-ram',action='store_true',help='Preload train/val windows in RAM (fp16 music) for faster training')
+    parser.add_argument('--val-every',type=int,default=1,help='Run validation every N epochs (and on final epoch)')
+    parser.add_argument('--save-every',type=int,default=1,help='Save last.pt every N epochs (and on final epoch)')
     parser.add_argument('--amp',action='store_true',help='Use CUDA bf16 autocast or fp16 with GradScaler')
     parser.add_argument('--tf32',action='store_true',help='Allow CUDA TF32 matrix multiplication')
     parser.add_argument('--balanced-emotion',action='store_true',help='Mild deterministic inverse-frequency epoch sampling')

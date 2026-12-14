@@ -105,6 +105,13 @@ python train.py \
   --device cuda \
   --epochs 400 \
   --batch-size 32 \
+  --lr-schedule cosine \
+  --warmup-epochs 15 \
+  --min-lr 2e-5 \
+  --ema-warmup \
+  --cache-ram \
+  --val-every 10 \
+  --save-every 100 \
   --amp --tf32
 ```
 
@@ -119,12 +126,26 @@ python train.py \
   --device cuda \
   --epochs 400 \
   --batch-size 32 \
+  --lr-schedule cosine \
+  --warmup-epochs 15 \
+  --min-lr 2e-5 \
+  --ema-warmup \
+  --cache-ram \
+  --val-every 10 \
+  --save-every 100 \
   --amp --tf32
 ```
 
-Training logs epoch summaries to `history.jsonl` and saves resumable
-checkpoints (`last.pt`, `best.pt`). Use `--resume CHECKPOINT` to continue
-training. Add `--max-steps 10` for a bounded debugging run.
+Training logs epoch summaries to `history.jsonl` and saves `last.pt`, `best.pt`,
+and the final epoch checkpoint (`motif_ep400.pt` / `completion_ep400.pt`).
+Evaluation uses the final epoch-400 checkpoint (`motif_ep400.pt` /
+`completion_ep400.pt`, equivalent to `last.pt`), **not** `best.pt`. Use
+`--resume CHECKPOINT` to continue training, and add `--max-steps 10` for a
+bounded debugging run.
+
+To run the full two-stage training, 3-seed test inference, and multi-seed
+evaluation end-to-end, execute `bash reproduce.sh` (or
+`PARALLEL=1 MOTIF_GPU=0 COMP_GPU=1 bash reproduce.sh`).
 
 ## Evaluation
 

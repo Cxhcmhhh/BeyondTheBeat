@@ -3,6 +3,7 @@
 Runs without external datasets, SMPL meshes, Jukebox, or pretrained checkpoints.
 """
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from beyond_beat.diffusion import StageDiffusion
 from beyond_beat.evaluate import dance_metrics, external_alignment
 from beyond_beat.evaluators import AlignmentNet, EmotionNet, FEATURE_DIM
 from beyond_beat.geometry import add_contacts, axis_angle_to_matrix, matrix_to_rotation_6d, smooth_motion_savgol
+from beyond_beat.infer import load_stage
 
 
 def _make_synthetic_motion(frames, seed):
@@ -330,6 +332,87 @@ class BeyondTheBeatTests(unittest.TestCase):
                 self.assertIn(key, report["prediction"])
                 self.assertTrue(np.isfinite(report["prediction"][key]))
                 self.assertNotIn(key, report["ground_truth"])
+
+    def test_cosine_warmup_cache_ram_and_final_epoch_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = _create_synthetic_dataset(tmp_path / "data", frames=36, music_dim=35)
+            motif_dir = tmp_path / "runs" / "motif"
+            proc = subprocess.run(
+                [
+                    sys.executable, "train.py",
+                    "--stage", "motif",
+                    "--config", "configs/smoke.json",
+                    "--data", str(data_dir),
+                    "--output", str(motif_dir),
+                    "--epochs", "2",
+                    "--batch-size", "2",
+                    "--lr-schedule", "cosine",
+                    "--warmup-epochs", "1",
+                    "--min-lr", "2e-5",
+                    "--ema-warmup",
+                    "--cache-ram",
+                    "--device", "cpu",
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assertTrue((motif_dir / "last.pt").is_file())
+            self.assertTrue((motif_dir / "motif_ep2.pt").is_file())
+            run_info = json.loads((motif_dir / "run.json").read_text(encoding="utf-8"))
+            opts = run_info["training_options"]
+            self.assertEqual(opts["lr_schedule"], "cosine")
+            self.assertEqual(opts["warmup_epochs"], 1)
+            self.assertAlmostEqual(opts["min_lr"], 2e-5)
+            self.assertTrue(opts["ema_warmup"])
+            loaded = load_stage(motif_dir / "motif_ep2.pt", device="cpu")
+            self.assertEqual(loaded.stage, "motif")
+
+    def test_reproduce_script_end_to_end_smoke(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = _create_synthetic_dataset(tmp_path / "data", frames=36, music_dim=35)
+            out_root = tmp_path / "runs"
+            eval_dir = tmp_path / "eval" / "generated"
+            results_json = tmp_path / "eval" / "results.json"
+            env = dict(os.environ)
+            env.update(
+                PYTHON=sys.executable,
+                CONFIG="configs/smoke.json",
+                DATA_DIR=str(data_dir),
+                OUT_ROOT=str(out_root),
+                EVAL_DIR=str(eval_dir),
+                RESULTS_JSON=str(results_json),
+                DEVICE="cpu",
+                EPOCHS="2",
+                BATCH_SIZE="2",
+                WARMUP_EPOCHS="1",
+                MIN_LR="2e-5",
+                VAL_EVERY="2",
+                SAVE_EVERY="2",
+                OVERLAP="8",
+                SEEDS="1234 1235",
+            )
+            proc = subprocess.run(
+                ["bash", "reproduce.sh"],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assertTrue((out_root / "motif" / "motif_ep2.pt").is_file())
+            self.assertTrue((out_root / "completion" / "completion_ep2.pt").is_file())
+            self.assertTrue((eval_dir / "seed_1234" / "song_te_0.npz").is_file())
+            self.assertTrue((eval_dir / "seed_1235" / "song_te_1.npz").is_file())
+            self.assertTrue(results_json.is_file())
+            self.assertTrue(results_json.with_suffix(".md").is_file())
+            summary = json.loads(results_json.read_text(encoding="utf-8"))
+            self.assertEqual(summary["seed_count"], 2)
+            for key in ("Distk", "Distg", "BAS", "PFC"):
+                self.assertTrue(np.isfinite(summary["prediction"][key]["mean"]))
 
 
 if __name__ == "__main__":

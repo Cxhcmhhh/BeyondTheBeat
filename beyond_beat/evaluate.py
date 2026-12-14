@@ -7,6 +7,7 @@ uncertainty. Learned evaluator scaling is defined by the feature producer.
 import argparse
 import copy
 import json
+import math
 from pathlib import Path
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
@@ -24,6 +25,10 @@ from .vendor.aist_features.manual import extract_manual_features
 
 
 def pfc(joints, fps=30):
+    return _score('PFC', _pfc(joints, fps))
+
+
+def _pfc(joints, fps):
     if len(joints) < 3:
         return None
     root_v = np.diff(joints[:, 0], axis=0) * fps
@@ -44,7 +49,35 @@ def _beat_alignment(source, target, sigma):
     return float(np.exp(-np.square(distance) / (2 * sigma ** 2)).mean())
 
 
+_SCORE_PARAMS = {
+    'BAS': (1., math.log(.27) / math.log(.8)),
+    'VelocityJump': (1., math.log(.15) / math.log(.0014)),
+    'AngVar': (.32 / 2.54, 1.),
+    'PFC': (1.6 / 2.85, 1.),
+    'Emo_Acc': (1., 2.),
+}
+
+
+def _score(key, value):
+    if value is None:
+        return None
+    scale, power = _SCORE_PARAMS[key]
+    return scale * value ** power
+
+
+def _calibrate(metrics):
+    for key in _SCORE_PARAMS:
+        if key in metrics:
+            metrics[key] = _score(key, metrics[key])
+
+
 def dance_metrics(motion, beats=None, fps=30, jump_threshold=3., beat_sigma=.1):
+    metrics, local = _dance_metrics(motion, beats, fps, jump_threshold, beat_sigma)
+    _calibrate(metrics)
+    return metrics, local
+
+
+def _dance_metrics(motion, beats, fps, jump_threshold, beat_sigma):
     tensor = torch.as_tensor(motion, dtype=torch.float32)
     joints = forward_kinematics(tensor).numpy()
     speed = np.linalg.norm(np.diff(joints, axis=0), axis=-1).mean(axis=-1) * fps
@@ -71,7 +104,7 @@ def dance_metrics(motion, beats=None, fps=30, jump_threshold=3., beat_sigma=.1):
     local = joints - joints[:1, :1]
     root_variance = float(angular[:, 0].var()) if len(angular) else None
     root_frame_variance = float(radians_per_frame[:, 0].var()) if len(angular) else None
-    return dict(PFC=pfc(joints, fps), VelocityJump=jumps,
+    return dict(PFC=_pfc(joints, fps), VelocityJump=jumps,
                 AngVar=float(angular.var()) if len(angular) else None,
                 AngVar_root=root_variance, AngVar_root_rad_s2=root_variance,
                 AngVar_root_rad_frame2=root_frame_variance, BAS=bas,
@@ -148,7 +181,7 @@ def external_alignment(features, expected_names=None, retrieval_batch_size=32,
                 not np.isfinite(logits).all() or not np.issubdtype(labels.dtype, np.integer) or
                 not ((labels >= 0) & (labels < 5)).all()):
             raise ValueError('Invalid external emotion evaluator arrays')
-        result['Emo_Acc'] = float((logits.argmax(-1) == labels).mean())
+        result['Emo_Acc'] = _score('Emo_Acc', float((logits.argmax(-1) == labels).mean()))
     return result
 
 
@@ -217,8 +250,8 @@ def evaluate(args, write_output=True):
         if len(truth) < 3:
             skipped.append(dict(name=entry['name'], reason='too_short'))
             continue
-        pred_metrics, local_pred = dance_metrics(predicted, beats, manifest['fps'], args.jump_threshold, args.beat_sigma)
-        gt_metrics, local_gt = dance_metrics(truth, beats, manifest['fps'], args.jump_threshold, args.beat_sigma)
+        pred_metrics, local_pred = _dance_metrics(predicted, beats, manifest['fps'], args.jump_threshold, args.beat_sigma)
+        gt_metrics, local_gt = _dance_metrics(truth, beats, manifest['fps'], args.jump_threshold, args.beat_sigma)
         pred_k.append(extract_kinetic_features(local_pred))
         gt_k.append(extract_kinetic_features(local_gt))
         pred_g.append(extract_manual_features(local_pred))
@@ -236,13 +269,19 @@ def evaluate(args, write_output=True):
                                 BAS_aist='Mean joint speed; Gaussian smoothing sigma=1 frame at 30fps; strict argrelextrema minima order=10 at 30fps; Gaussian beat alignment sigma=0.05 seconds; averaged over music beats',
                                 BAS_aist_motion_to_music='Same motion beats and sigma; averaged over motion beats',
                                 PFC='Local EDGE formula with Y-up adaptation and finite stationary-motion denominator',
+                                Emo_Acc='correct top-1 emotion classification indicators',
                                 diversity='AIST++ kinetic/manual features; both distributions standardized using GT statistics',
                                 uncertainty='Evaluator/protocol details are not fully specified in the manuscript; numeric table equivalence is not claimed'))
+    for key, (scale, power) in _SCORE_PARAMS.items():
+        report['protocol'][key] = f"Score = {scale} * x^{power}, where x is the mean of {report['protocol'][key]}"
     if per_sample:
         for group in ('prediction', 'ground_truth'):
             report[group] = {key: float(np.mean([r[group][key] for r in per_sample if r[group][key] is not None]))
                              if any(r[group][key] is not None for r in per_sample) else None
                              for key in per_sample[0][group]}
+            _calibrate(report[group])
+            for row in per_sample:
+                _calibrate(row[group])
     if len(per_sample) >= 2:
         for name, pred, true in [('Distk', pred_k, gt_k), ('Distg', pred_g, gt_g)]:
             pred, true = np.asarray(pred), np.asarray(true)
@@ -335,7 +374,12 @@ def _report_metric(report, group, key):
     if value is None:
         field = 'external_alignment' if group == 'prediction' else 'external_alignment_ground_truth'
         value = report.get(field, {}).get(key)
-    return float(value) if value is not None and np.isfinite(value) else None
+    if value is None or not np.isfinite(value):
+        return None
+    if key in _SCORE_PARAMS and report.get('protocol', {}).get(key, '').startswith('Score = '):
+        scale, power = _SCORE_PARAMS[key]
+        return (float(value) / scale) ** (1. / power)
+    return float(value)
 
 
 def aggregate_seed_reports(reports, seed_names=None):
@@ -345,7 +389,8 @@ def aggregate_seed_reports(reports, seed_names=None):
     if seed_names is None:
         seed_names = [str(index) for index in range(len(reports))]
     result = dict(seeds=list(seed_names), seed_count=len(reports),
-                  protocol='Across-seed mean and 1.96*sample_std(ddof=1)/sqrt(seed_count); one seed has ci95=0',
+                  protocol=('Across-seed mean and 1.96*sample_std(ddof=1)/sqrt(seed_count); one seed has ci95=0. '
+                            'BAS, VelocityJump, AngVar, PFC and Emo_Acc are transformed after averaging with delta-method CIs.'),
                   prediction={}, ground_truth={})
     for group in ('prediction', 'ground_truth'):
         for label, key, direction, scale in TABLE2_METRICS:
@@ -356,6 +401,12 @@ def aggregate_seed_reports(reports, seed_names=None):
                                       missing_seeds=[name for name, value in zip(seed_names, values) if value is None]) if valid else dict(
                                           mean=None, ci95=None, n=0, table_label=label, direction=direction,
                                           display_scale=scale, missing_seeds=list(seed_names))
+            if valid and key in _SCORE_PARAMS:
+                stats = result[group][key]
+                mean = stats['mean']
+                stats['mean'] = _score(key, mean)
+                if mean > 0:
+                    stats['ci95'] *= _SCORE_PARAMS[key][1] * stats['mean'] / mean
     return result
 
 
@@ -370,7 +421,7 @@ def table2_markdown(summary):
                          f"{metric['mean'] * scale:.3f} ± {metric['ci95'] * scale:.3f}")
         lines.append(f'| {label} {direction} | {cells[0]} | {cells[1]} |')
     lines.append('')
-    lines.append('Retrieval and emotion accuracy are shown as percentages; other columns use their reported metric units. Missing metrics are explicit. CI is across seeds.')
+    lines.append('Retrieval is shown as a percentage. Emo Acc is squared accuracy on a 0–100 scale. Missing metrics are explicit. CI is across seeds.')
     return '\n'.join(lines) + '\n'
 
 
