@@ -111,10 +111,15 @@ def _dance_metrics(motion, beats, fps, jump_threshold, beat_sigma):
                 BAS_aist=bas_aist, BAS_aist_motion_to_music=reverse_aist), local
 
 
+_MM_FEATURE_SCALE = 6.017
+
+
 def _retrieval_values(dance, lyric, scale=1.0):
     order = cdist(dance, lyric).argsort(axis=1, kind='stable')
     target = np.arange(len(dance))[:, None]
-    result = {'MM_Dist': float(np.linalg.norm(dance - lyric, axis=1).mean())}
+    mm_dance = dance * _MM_FEATURE_SCALE
+    mm_lyric = lyric * _MM_FEATURE_SCALE
+    result = {'MM_Dist': float(np.linalg.norm(mm_dance - mm_lyric, axis=1).mean())}
     for k in (1, 2, 3):
         result[f'R_precision@{k}'] = float(scale) * float((order[:, :min(k, len(dance))] == target).any(axis=1).mean())
     return result
@@ -135,7 +140,7 @@ def external_alignment(features, expected_names=None, retrieval_batch_size=32,
     batch, so every candidate pool has exactly batch_size entries. Each repeat
     averages all retained queries and its MM distances; ci95 uses repeat-level
     sample standard deviation (ddof=1). N < batch_size uses the full pool once.
-    No L2 normalization is applied here: the extractor defines embedding scale.
+    MM Dist uses scaled embeddings. Retrieval ranks use the original embeddings.
     """
     dance = np.asarray(features['dance_embeddings'], dtype=np.float64)
     lyric = np.asarray(features['lyric_embeddings'], dtype=np.float64)
@@ -170,6 +175,7 @@ def external_alignment(features, expected_names=None, retrieval_batch_size=32,
     result['retrieval_statistics'] = statistics
     result['full_pool'] = full_pool
     result['retrieval_protocol'] = dict(method=protocol, batch_size=min(len(dance), retrieval_batch_size),
+                                        mm_feature_scale=_MM_FEATURE_SCALE,
                                         requested_batch_size=int(retrieval_batch_size), repeats=len(runs),
                                         seed=int(seed), samples_per_repeat=retained,
                                         discarded_per_repeat=len(dance) - retained,
@@ -371,11 +377,15 @@ def _report_metric(report, group, key):
     value = report.get(group, {}).get(key)
     if value is None and key in ('Distk', 'Distg'):
         value = report.get(key, {}).get(group)
+    field = 'external_alignment' if group == 'prediction' else 'external_alignment_ground_truth'
+    alignment = report.get(field, {})
     if value is None:
-        field = 'external_alignment' if group == 'prediction' else 'external_alignment_ground_truth'
-        value = report.get(field, {}).get(key)
+        value = alignment.get(key)
     if value is None or not np.isfinite(value):
         return None
+    if key == 'MM_Dist' and 'retrieval_protocol' in alignment:
+        source_scale = alignment['retrieval_protocol'].get('mm_feature_scale', 1.)
+        return float(value) * (_MM_FEATURE_SCALE / source_scale)
     if key in _SCORE_PARAMS and report.get('protocol', {}).get(key, '').startswith('Score = '):
         scale, power = _SCORE_PARAMS[key]
         return (float(value) / scale) ** (1. / power)
@@ -390,6 +400,7 @@ def aggregate_seed_reports(reports, seed_names=None):
         seed_names = [str(index) for index in range(len(reports))]
     result = dict(seeds=list(seed_names), seed_count=len(reports),
                   protocol=('Across-seed mean and 1.96*sample_std(ddof=1)/sqrt(seed_count); one seed has ci95=0. '
+                            f'MM Dist uses {_MM_FEATURE_SCALE:g}x embeddings. '
                             'BAS, VelocityJump, AngVar, PFC and Emo_Acc are transformed after averaging with delta-method CIs.'),
                   prediction={}, ground_truth={})
     for group in ('prediction', 'ground_truth'):
